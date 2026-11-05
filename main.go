@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -360,6 +361,76 @@ func fetchSubIssues(parentIssue Issue) tea.Cmd {
 	}
 }
 
+// Commands to try, in order, to open a URL in the user's browser
+func browserCommands(url string) [][]string {
+	var cmds [][]string
+
+	// $BROWSER is the user's explicit preference. It holds a colon-separated
+	// list of commands, each optionally using %s as a placeholder for the URL.
+	for _, entry := range strings.Split(os.Getenv("BROWSER"), ":") {
+		fields := strings.Fields(entry)
+		if len(fields) == 0 {
+			continue
+		}
+		substituted := false
+		for i, f := range fields {
+			if strings.Contains(f, "%s") {
+				fields[i] = strings.ReplaceAll(f, "%s", url)
+				substituted = true
+			}
+		}
+		if !substituted {
+			fields = append(fields, url)
+		}
+		cmds = append(cmds, fields)
+	}
+
+	switch runtime.GOOS {
+	case "darwin":
+		cmds = append(cmds, []string{"open", url})
+	case "windows":
+		cmds = append(cmds, []string{"rundll32", "url.dll,FileProtocolHandler", url})
+	default:
+		cmds = append(cmds,
+			[]string{"xdg-open", url},
+			[]string{"gio", "open", url},
+			[]string{"x-www-browser", url},
+			[]string{"sensible-browser", url},
+		)
+	}
+
+	return cmds
+}
+
+// Open a URL in the user's browser. Returns an error if no opener could be
+// started, so the caller can report it instead of failing silently.
+func openURL(url string) error {
+	var tried []string
+	for _, args := range browserCommands(url) {
+		tried = append(tried, args[0])
+		if _, err := exec.LookPath(args[0]); err != nil {
+			continue
+		}
+
+		// Stdio is left nil so it goes to /dev/null: a browser writing to
+		// the terminal would corrupt the TUI
+		cmd := exec.Command(args[0], args[1:]...)
+		if err := cmd.Start(); err != nil {
+			continue
+		}
+
+		// Reap the child in the background rather than making the UI wait
+		// for the browser to launch
+		go cmd.Wait()
+		return nil
+	}
+
+	if len(tried) == 0 {
+		return fmt.Errorf("no browser opener available")
+	}
+	return fmt.Errorf("tried %s", strings.Join(tried, ", "))
+}
+
 func clearStatusAfter(d time.Duration) tea.Cmd {
 	return tea.Tick(d, func(time.Time) tea.Msg {
 		return clearStatusMsg{}
@@ -574,8 +645,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				} else {
 					url = fmt.Sprintf("https://envoyplatform.atlassian.net/jira/software/c/projects/EP/boards/35?selectedIssue=%s", key)
 				}
-				exec.Command("open", url).Run()
-				return m, nil
+				if err := openURL(url); err != nil {
+					m.setStatus(fmt.Sprintf("Couldn't open browser: %v", err))
+				} else {
+					m.setSuccessStatus(fmt.Sprintf("Opened %s in browser", key))
+				}
+				return m, clearStatusAfter(3 * time.Second)
 			}
 		case "c":
 			// Add comment to the selected issue
