@@ -87,6 +87,10 @@ type model struct {
 	parentCursor int     // Remember cursor position in parent view
 	parentScroll int     // Remember scroll position in parent view
 	parentIssues []Issue // Remember parent issues list for returning
+
+	// PR-review view
+	view   viewMode
+	review reviewModel
 }
 
 // Styles
@@ -456,6 +460,11 @@ func (m model) Init() tea.Cmd {
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
+		// When a PR-review view is active, route keys to it.
+		if m.view != viewJira {
+			return m.updateReviewKey(msg)
+		}
+
 		// Handle help modal toggle
 		if m.showHelp {
 			switch msg.String() {
@@ -652,6 +661,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, clearStatusAfter(3 * time.Second)
 			}
+		case "a":
+			// Open PR-review view: find open PRs in envoy-web for this EP key
+			if len(m.issues) > 0 {
+				key := m.issues[m.cursor].Key
+				m.view = viewPRPicker
+				m.review = reviewModel{phase: phaseLoading, issueKey: key}
+				return m, tea.Batch(m.spinner.Tick, fetchPRs(key))
+			}
 		case "c":
 			// Add comment to the selected issue
 			if len(m.issues) > 0 {
@@ -704,6 +721,42 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+
+	case prsMsg:
+		if msg.err != nil {
+			m.view = viewJira
+			m.setStatus(fmt.Sprintf("Couldn't list PRs for %s: %v", m.review.issueKey, msg.err))
+			return m, clearStatusAfter(4 * time.Second)
+		}
+		if len(msg.prs) == 0 {
+			m.view = viewJira
+			m.setStatus(fmt.Sprintf("No open PRs found for %s", m.review.issueKey))
+			return m, clearStatusAfter(3 * time.Second)
+		}
+		m.review.prs = msg.prs
+		m.review.prCursor = 0
+		if len(msg.prs) == 1 {
+			pr := msg.prs[0]
+			m.review.pr = pr
+			m.review.phase = phaseLoading
+			m.view = viewPRReview
+			return m, tea.Batch(m.spinner.Tick, fetchPRReview(pr))
+		}
+		m.review.phase = phasePicker
+		m.view = viewPRPicker
+
+	case prReviewMsg:
+		if msg.err != nil {
+			m.review.err = msg.err.Error()
+			m.review.phase = phaseList
+			return m, nil
+		}
+		m.review.pr = msg.pr
+		m.review.items = msg.items
+		m.review.cursor = 0
+		m.review.scrollOffset = 0
+		m.review.err = ""
+		m.review.phase = phaseList
 
 	case issuesMsg:
 		refreshKey := m.refreshKey
@@ -1124,6 +1177,14 @@ func (m model) renderTableView() string {
 }
 
 func (m model) View() string {
+	// PR-review views render independently of the Jira list.
+	switch m.view {
+	case viewPRPicker:
+		return m.renderPRPicker()
+	case viewPRReview:
+		return m.renderReviewView()
+	}
+
 	if m.loading {
 		return m.spinner.View() + " Loading issues..."
 	}
@@ -1149,38 +1210,23 @@ func (m model) View() string {
 
 	// Overlay help modal if active
 	if m.showHelp {
-		bg := lipgloss.Color("235")
-
-		titleStyle := helpTitleStyle.Background(bg)
-		keyStyle := helpKeyStyle.Background(bg)
-		descStyle := helpDescStyle.Background(bg)
-
-		// Build each line with consistent width
-		lines := []string{
-			titleStyle.Render("Keyboard Shortcuts"),
-			"",
-			keyStyle.Render("j/↓/ctrl+n   ") + descStyle.Render("  Move down        "),
-			keyStyle.Render("k/↑/ctrl+p   ") + descStyle.Render("  Move up          "),
-			keyStyle.Render("ctrl+d/ctrl+u") + descStyle.Render("  Page down/up     "),
-			keyStyle.Render("g/G          ") + descStyle.Render("  Top/bottom       "),
-			keyStyle.Render("v/enter      ") + descStyle.Render("  View issue       "),
-			keyStyle.Render("s/→          ") + descStyle.Render("  View sub-issues  "),
-			keyStyle.Render("u/←/Esc      ") + descStyle.Render("  Back to parent   "),
-			keyStyle.Render("c            ") + descStyle.Render("  Add comment      "),
-			keyStyle.Render("o            ") + descStyle.Render("  Open in browser  "),
-			keyStyle.Render("m            ") + descStyle.Render("  Move issue       "),
-			keyStyle.Render("t            ") + descStyle.Render("  Toggle view      "),
-			keyStyle.Render("f            ") + descStyle.Render("  Toggle filter    "),
-			keyStyle.Render("r            ") + descStyle.Render("  Refresh          "),
-			keyStyle.Render("q/ctrl+c     ") + descStyle.Render("  Quit             "),
-			"",
-			descStyle.Render("Press ?, Esc, or Ctrl+g to close  "),
-		}
-
-		help := strings.Join(lines, "\n")
-		helpBox := helpBoxStyle.Render(help)
-
-		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, helpBox)
+		return m.renderHelpModal("Keyboard Shortcuts", [][2]string{
+			{"j/↓/ctrl+n", "Move down"},
+			{"k/↑/ctrl+p", "Move up"},
+			{"ctrl+d/ctrl+u", "Page down/up"},
+			{"g/G", "Top/bottom"},
+			{"v/enter", "View issue"},
+			{"a", "AI PR review"},
+			{"s/→", "View sub-issues"},
+			{"u/←/Esc", "Back to parent"},
+			{"c", "Add comment"},
+			{"o", "Open in browser"},
+			{"m", "Move issue"},
+			{"t", "Toggle view"},
+			{"f", "Toggle filter"},
+			{"r", "Refresh"},
+			{"q/ctrl+c", "Quit"},
+		})
 	}
 
 	content = strings.TrimRight(content, "\n")
@@ -1194,6 +1240,39 @@ func (m model) View() string {
 	content += m.statusView()
 
 	return content
+}
+
+// renderHelpModal draws a centered keyboard-shortcut box. Each row is a
+// {keys, description} pair; columns are padded so every line has the same
+// width and the background fills evenly.
+func (m model) renderHelpModal(title string, rows [][2]string) string {
+	bg := lipgloss.Color("235")
+
+	titleStyle := helpTitleStyle.Background(bg)
+	keyStyle := helpKeyStyle.Background(bg)
+	descStyle := helpDescStyle.Background(bg)
+
+	keyW, descW := 0, 0
+	for _, r := range rows {
+		keyW = max(keyW, lipgloss.Width(r[0]))
+		descW = max(descW, lipgloss.Width(r[1]))
+	}
+	pad := func(s string, w int) string {
+		return s + strings.Repeat(" ", w-lipgloss.Width(s))
+	}
+
+	footer := "Press ?, Esc, or Ctrl+g to close"
+	lineW := max(keyW+2+descW+2, lipgloss.Width(footer)+2)
+
+	lines := []string{titleStyle.Render(title), ""}
+	for _, r := range rows {
+		lines = append(lines, keyStyle.Render(pad(r[0], keyW))+
+			descStyle.Render(pad("  "+r[1], lineW-keyW)))
+	}
+	lines = append(lines, "", descStyle.Render(pad(footer, lineW)))
+
+	helpBox := helpBoxStyle.Render(strings.Join(lines, "\n"))
+	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, helpBox)
 }
 
 func main() {
