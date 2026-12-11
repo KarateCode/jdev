@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 )
@@ -87,6 +88,13 @@ type model struct {
 	parentCursor int     // Remember cursor position in parent view
 	parentScroll int     // Remember scroll position in parent view
 	parentIssues []Issue // Remember parent issues list for returning
+
+	// Search ('/'). While searchQuery is set the list shows its results and
+	// filter still holds the filter to return to.
+	searchPrompt  bool
+	searchInput   textinput.Model
+	searchQuery   string
+	searchPending string // query of the in-flight search, if any
 
 	// PR-review view
 	view   viewMode
@@ -465,6 +473,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateReviewKey(msg)
 		}
 
+		if m.searchPrompt {
+			return m.updateSearchPrompt(msg)
+		}
+
 		// Handle help modal toggle
 		if m.showHelp {
 			switch msg.String() {
@@ -479,6 +491,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "?":
 			m.showHelp = true
 			return m, nil
+		case "/":
+			return m.openSearchPrompt()
 		case "ctrl+c", "q":
 			return m, tea.Quit
 		case "up", "ctrl+p", "k":
@@ -509,6 +523,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.ensureCursorVisible()
 			return m, nil
 		case "f":
+			// Leaving search goes back to the filter it was opened from
+			if m.searchQuery != "" {
+				return m.exitSearch()
+			}
 			// Cycle through filters
 			switch m.filter {
 			case filterDevReview:
@@ -531,6 +549,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.refreshKey = ""
 			if len(m.issues) > 0 && m.cursor < len(m.issues) {
 				m.refreshKey = m.issues[m.cursor].Key
+			}
+			if m.searchQuery != "" && m.parentIssue == nil {
+				return m.runSearch(m.searchQuery)
 			}
 			m.loading = true
 			return m, tea.Batch(m.spinner.Tick, fetchIssues(m.filter))
@@ -716,7 +737,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.ensureCursorVisible()
 				return m, nil
 			}
+			if m.searchQuery != "" {
+				return m.exitSearch()
+			}
 		}
+
+	case searchResultsMsg:
+		return m.handleSearchResults(msg)
 
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
@@ -854,6 +881,9 @@ func (m model) currentTitle() string {
 	if m.parentIssue != nil {
 		return fmt.Sprintf("Sub-issues of %s", m.parentIssue.Key)
 	}
+	if m.searchQuery != "" {
+		return m.searchTitle()
+	}
 	return m.filter.title()
 }
 
@@ -911,8 +941,8 @@ func (m model) visibleCount() int {
 	}
 
 	footer := 1 // Scroll indicator
-	if m.statusMsg != "" {
-		footer += 2 // Blank spacer row + the message
+	if m.searchPrompt || m.statusMsg != "" {
+		footer += 2 // Blank spacer row + the message or search prompt
 	}
 
 	available := m.height - m.headerHeight() - footer
@@ -1186,6 +1216,9 @@ func (m model) View() string {
 	}
 
 	if m.loading {
+		if m.searchPending != "" {
+			return m.spinner.View() + fmt.Sprintf(" Searching Jira for %q...", m.searchPending)
+		}
 		return m.spinner.View() + " Loading issues..."
 	}
 
@@ -1194,7 +1227,8 @@ func (m model) View() string {
 	}
 
 	if len(m.issues) == 0 {
-		return fmt.Sprintf("\nNo tickets found with status '%s'.\n\n(Press 'r' to refresh, 'q' to quit.)", m.filter.title())
+		return fmt.Sprintf("\nNo tickets found with status '%s'.\n\n(Press 'r' to refresh, '/' to search, 'q' to quit.)", m.filter.title()) +
+			m.footerView()
 	}
 
 	// Guard the render itself, so the selection is on screen even if the
@@ -1218,12 +1252,13 @@ func (m model) View() string {
 			{"v/enter", "View issue"},
 			{"a", "AI PR review"},
 			{"s/→", "View sub-issues"},
-			{"u/←/Esc", "Back to parent"},
+			{"u/←/Esc", "Back to parent / leave search"},
+			{"/", "Search EP/EST"},
 			{"c", "Add comment"},
 			{"o", "Open in browser"},
 			{"m", "Move issue"},
 			{"t", "Toggle view"},
-			{"f", "Toggle filter"},
+			{"f", "Toggle filter / leave search"},
 			{"r", "Refresh"},
 			{"q/ctrl+c", "Quit"},
 		})
@@ -1236,10 +1271,18 @@ func (m model) View() string {
 		content += "\n" + indicator
 	}
 
-	// Append status message if present
-	content += m.statusView()
+	content += m.footerView()
 
 	return content
+}
+
+// footerView is the search prompt when it is open, otherwise the status
+// message (if any)
+func (m model) footerView() string {
+	if m.searchPrompt {
+		return m.searchPromptView()
+	}
+	return m.statusView()
 }
 
 // renderHelpModal draws a centered keyboard-shortcut box. Each row is a
