@@ -443,6 +443,41 @@ func openURL(url string) error {
 	return fmt.Errorf("tried %s", strings.Join(tried, ", "))
 }
 
+// popupView runs viewCmd in a centered floating window when jdev is inside
+// tmux or Rex. It returns false when neither is available, so the caller can
+// fall back to suspending the TUI.
+func popupView(viewCmd string) bool {
+	if os.Getenv("TMUX") != "" {
+		exec.Command("tmux", "display-popup", "-E", "-w", "100", "-h", "80%", "-x", "C", "-y", "C",
+			"bash", "-c", viewCmd).Run()
+		return true
+	}
+	if block := os.Getenv("REX_BLOCK"); block != "" {
+		options := map[string]any{
+			"command":     []string{"bash", "-c", viewCmd},
+			"interactive": true,
+		}
+		if cwd, err := os.Getwd(); err == nil {
+			options["cwd"] = cwd
+		}
+		args, err := json.Marshal(map[string]any{
+			"bounds": []float64{0.26, 0.1, 0.48, 0.8},
+			"layout": map[string]any{
+				"block": map[string]any{
+					"flavor":  "com.superlogical.terminal.shell",
+					"options": options,
+				},
+			},
+			"focus": true,
+		})
+		if err != nil {
+			return false
+		}
+		return exec.Command("rex", "api", "call", "-s", block, "session.new_layer", string(args)).Run() == nil
+	}
+	return false
+}
+
 func clearStatusAfter(d time.Duration) tea.Cmd {
 	return tea.Tick(d, func(time.Time) tea.Msg {
 		return clearStatusMsg{}
@@ -575,11 +610,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					viewCmd = fmt.Sprintf("jira issue view %s --comments 50", key)
 				}
 
-				if os.Getenv("TMUX") != "" {
-					// Running inside tmux, use popup
-					cmd := exec.Command("tmux", "display-popup", "-E", "-w", "100", "-h", "80%", "-x", "C", "-y", "C",
-						"bash", "-c", viewCmd)
-					cmd.Run()
+				if popupView(viewCmd) {
 					return m, nil
 				}
 				// Fallback: suspend TUI and run directly
@@ -607,10 +638,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						viewCmd = fmt.Sprintf("jira issue view %s --comments 50", key)
 					}
 
-					if os.Getenv("TMUX") != "" {
-						cmd := exec.Command("tmux", "display-popup", "-E", "-w", "100", "-h", "80%", "-x", "C", "-y", "C",
-							"bash", "-c", viewCmd)
-						cmd.Run()
+					if popupView(viewCmd) {
 						return m, nil
 					}
 					cmd := exec.Command("bash", "-c", viewCmd)
