@@ -139,19 +139,29 @@ func (m model) handleSearchResults(msg searchResultsMsg) (tea.Model, tea.Cmd) {
 	m.searchPending = ""
 	m.loading = false
 
-	// On failure or no matches, keep whatever list was showing.
+	// On failure or no matches, keep whatever list was showing. A startup
+	// search has no list yet, so it loads the filter list instead.
 	if msg.err != nil {
 		m.refreshKey = ""
-		m.setStatus(fmt.Sprintf("Search failed: %v", msg.err))
+		reason := fmt.Sprintf("Search failed: %v", msg.err)
+		if m.startupSearch {
+			return m.fallBackToFilter(reason)
+		}
+		m.setStatus(reason)
 		m.ensureCursorVisible()
 		return m, clearStatusAfter(4 * time.Second)
 	}
 	if len(msg.issues) == 0 {
 		m.refreshKey = ""
-		m.setStatus(fmt.Sprintf("No EP/EST tickets match %q", msg.query))
+		reason := fmt.Sprintf("No EP/EST tickets match %q", msg.query)
+		if m.startupSearch {
+			return m.fallBackToFilter(reason)
+		}
+		m.setStatus(reason)
 		m.ensureCursorVisible()
 		return m, clearStatusAfter(3 * time.Second)
 	}
+	m.startupSearch = false
 
 	refreshing := m.searchQuery == msg.query && m.parentIssue == nil
 	m.searchQuery = msg.query

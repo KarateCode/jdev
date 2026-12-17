@@ -96,6 +96,12 @@ type model struct {
 	searchQuery   string
 	searchPending string // query of the in-flight search, if any
 
+	// Startup search (-search / -here). startupSearch is set until its
+	// results arrive, so an empty result can fall back to the filter list.
+	// deferredStatus is shown once the first filter list has loaded.
+	startupSearch  bool
+	deferredStatus string
+
 	// PR-review view
 	view   viewMode
 	review reviewModel
@@ -497,6 +503,9 @@ func initialModel(tableView bool, filter filterType) model {
 }
 
 func (m model) Init() tea.Cmd {
+	if m.startupSearch {
+		return tea.Batch(m.spinner.Tick, fetchSearch(m.searchPending))
+	}
 	return tea.Batch(m.spinner.Tick, fetchIssues(m.filter))
 }
 
@@ -829,6 +838,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					break
 				}
 			}
+		}
+
+		if m.deferredStatus != "" {
+			m.setStatus(m.deferredStatus)
+			m.deferredStatus = ""
+			m.ensureCursorVisible()
+			return m, clearStatusAfter(5 * time.Second)
 		}
 
 	case errMsg:
@@ -1349,10 +1365,17 @@ func (m model) renderHelpModal(title string, rows [][2]string) string {
 func main() {
 	toggleView := flag.String("toggleview", "", "Initial view mode: 'table' or 'column'")
 	filterFlag := flag.String("filter", "", "Initial filter: 'Dev Review', 'Me', 'Release Tasks', or 'Dev Support'")
+	searchFlag := flag.String("search", "", "Open on search results: 'EP-123', '123', or words")
+	hereFlag := flag.Bool("here", false, "Open on the EP/EST ticket named in the current git branch")
 	flag.Parse()
 
-	// Determine initial view based on flag
-	tableView := false
+	if *hereFlag && *searchFlag != "" {
+		fmt.Fprintln(os.Stderr, "jdev: use -here or -search, not both")
+		os.Exit(2)
+	}
+
+	// Determine initial view based on flag. -here defaults to table view.
+	tableView := *hereFlag
 	if *toggleView == "table" {
 		tableView = true
 	} else if *toggleView == "column" {
@@ -1372,7 +1395,18 @@ func main() {
 		filter = filterDevSupport
 	}
 
-	p := tea.NewProgram(initialModel(tableView, filter), tea.WithAltScreen())
+	m := initialModel(tableView, filter)
+	if *hereFlag {
+		if key, err := hereKey(); err != nil {
+			m = m.withStartupStatus(err.Error())
+		} else {
+			m = m.withStartupSearch(key)
+		}
+	} else if q := strings.TrimSpace(*searchFlag); q != "" {
+		m = m.withStartupSearch(q)
+	}
+
+	p := tea.NewProgram(m, tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
 		fmt.Printf("Error running program: %v\n", err)
 		os.Exit(1)

@@ -47,11 +47,35 @@ extract_adf_text() {
     ' 2>/dev/null
 }
 
-# Show the standard jira view first (without comments initially)
-jira issue view "$ISSUE_KEY" --plain
+RAW_DATA=$(jira issue view "$ISSUE_KEY" --raw 2>/dev/null)
 
-# Fetch the AI Analysis field (available on both EST and EP tickets)
-AI_ANALYSIS=$(jira issue view "$ISSUE_KEY" --raw 2>/dev/null | jq -r '.fields.customfield_11723 // empty')
+# Client / Region / Environment, as in the Jira web UI's right pane. Each is
+# a multi-select field; fields the ticket doesn't have are left out.
+ENV_LINE=$(echo "$RAW_DATA" | jq -r '
+    def vals(f): (f // []) | map(.value) | join(", ");
+    [
+        ["🏢 Client", vals(.fields.customfield_10403)],
+        ["🌍 Region", vals(.fields.customfield_10404)],
+        ["🖥️  Environment", vals(.fields.customfield_10405)]
+    ]
+    | map(select(.[1] != "") | "\(.[0]): \(.[1])")
+    | join("   ")
+' 2>/dev/null)
+
+# Show the standard jira view first (without comments initially), with the
+# Client/Region/Environment row added just above the Description
+if [[ -n "$ENV_LINE" ]]; then
+    jira issue view "$ISSUE_KEY" --plain | ENV_LINE="  $ENV_LINE" awk '
+        !done && /-- Description --/ { print ENVIRON["ENV_LINE"]; print ""; done = 1 }
+        { print }
+        END { if (!done) { print ""; print ENVIRON["ENV_LINE"] } }
+    '
+else
+    jira issue view "$ISSUE_KEY" --plain
+fi
+
+# The AI Analysis field (available on both EST and EP tickets)
+AI_ANALYSIS=$(echo "$RAW_DATA" | jq -r '.fields.customfield_11723 // empty')
 
 if [[ -n "$AI_ANALYSIS" && "$AI_ANALYSIS" != "null" ]]; then
     echo ""
@@ -63,8 +87,7 @@ if [[ -n "$AI_ANALYSIS" && "$AI_ANALYSIS" != "null" ]]; then
     echo ""
 fi
 
-# Fetch and display subtasks (reuse the raw data we already fetched, or fetch again)
-RAW_DATA=$(jira issue view "$ISSUE_KEY" --raw 2>/dev/null)
+# Display subtasks
 SUBTASKS=$(echo "$RAW_DATA" | jq -r '.fields.subtasks // []')
 SUBTASK_COUNT=$(echo "$SUBTASKS" | jq 'length')
 
