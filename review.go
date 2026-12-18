@@ -21,7 +21,8 @@ import (
 // Selecting an EP and pressing 'a' switches the TUI to this view. It finds
 // open PRs in appropos/envoy-web matching the Jira key, lets you pick one,
 // parses the "Envoy AI Code Review" findings into High/Medium/Low items, and
-// sends the selected item to the Claude Code pane on the right via tmux.
+// sends the selected item to the Claude Code pane on the right via tmux or
+// Rex.
 // ---------------------------------------------------------------------------
 
 const (
@@ -589,7 +590,7 @@ func parseItem(pr PullRequest, title, block string, idx int) ReviewItem {
 }
 
 // ---------------------------------------------------------------------------
-// Sending to Claude Code (tmux)
+// Sending to Claude Code (tmux; Rex is in rex.go)
 // ---------------------------------------------------------------------------
 
 func tmuxOut(args ...string) (string, error) {
@@ -660,15 +661,23 @@ func findRightPane() (string, error) {
 	return id, nil
 }
 
-// sendToClaude finds the pane to the right, pastes the message, and submits.
-// Uses a named tmux buffer + bracketed paste (-p) + keep-LF (-r); no C-c.
+// sendToClaude pastes the item into the pane to the right of jdev and
+// submits it, using tmux or Rex, whichever jdev is running in.
 func sendToClaude(item ReviewItem) error {
 	msg := claudeMessagePrefix + "\n\n" + item.messageBody()
 
-	if os.Getenv("TMUX") == "" {
-		return fmt.Errorf("not running inside tmux")
+	if os.Getenv("TMUX") != "" {
+		return sendToClaudeTmux(msg)
 	}
+	if block := os.Getenv("REX_BLOCK"); block != "" {
+		return sendToClaudeRex(block, msg)
+	}
+	return fmt.Errorf("not running inside tmux or Rex")
+}
 
+// sendToClaudeTmux uses a named tmux buffer + bracketed paste (-p) +
+// keep-LF (-r); no C-c.
+func sendToClaudeTmux(msg string) error {
 	// 1) Is there a pane to the right?
 	paneID, err := findRightPane()
 	if err != nil {
